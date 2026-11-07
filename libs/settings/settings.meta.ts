@@ -416,9 +416,13 @@ export const settingsMetadata = {
 		kind: 'number',
 		label: 'Datacarrier cost',
 		bitcoinLabel: 'datacarriercost',
-		description: 'Treat extra data in transactions as at least N vbytes per actual byte.',
+		description:
+			'Treat extra data in transactions as at least N vbytes per actual byte, 0 to 1000 in steps of 0.25. This policy size also orders mining, eviction and replacement.',
 		subDescription: 'Note: datacarrier must be enabled for this setting to take effect.',
-		default: 1,
+		min: 0,
+		max: 1000,
+		step: 0.25,
+		default: 2,
 	},
 
 	acceptnonstddatacarrier: {

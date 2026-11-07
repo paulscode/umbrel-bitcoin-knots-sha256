@@ -185,6 +185,28 @@ export async function migrateBip110() {
 	}
 }
 
+// Bitcoin Knots SHA256 32.x raised the -datacarriercost default from 1 to 2, and so did this app's
+// UI default. A settings.json written by a 31.x image stores 1, which cannot be told apart from a
+// deliberate choice, so it is raised to 2 once, when an image with this migration first starts
+// (decisions/0026; the release notes tell anyone who wants 1 to set it again). A marker file makes
+// it run once: a later 1 set by the user stays.
+export async function migrateDatacarriercost32() {
+	const marker = path.join(APP_STATE_DIR, '.migrated-datacarriercost-32')
+	if (await fse.pathExists(marker)) return
+	if (await fse.pathExists(SETTINGS_JSON)) {
+		const config = await fse.readJson(SETTINGS_JSON).catch((err) => {
+			const msg =
+				err instanceof SyntaxError ? '[migration] Invalid JSON in settings.json' : '[migration] Unable to read settings.json'
+			throw new Error(`${msg}: ${err.message}`)
+		})
+		if (Number(config.datacarriercost) === 1) {
+			config.datacarriercost = 2
+			await writeWithBackup(SETTINGS_JSON, JSON.stringify(config, null, 2) + '\n')
+		}
+	}
+	await fse.writeFile(marker, new Date().toISOString() + '\n')
+}
+
 // Previous app's bitcoin-config.json for reference:
 
 // const DEFAULT_ADVANCED_SETTINGS = {

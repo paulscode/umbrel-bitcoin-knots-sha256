@@ -16,7 +16,7 @@ import {
 	type SettingsSchema,
 	type SelectedVersion,
 } from '#settings'
-import {migrateBip110, migrateLegacyConfig} from './migration.js'
+import {migrateBip110, migrateDatacarriercost32, migrateLegacyConfig} from './migration.js'
 
 const BITCOIN_CONF_INCLUDE_LINE = `includeconf=${path.basename(UMBREL_BITCOIN_CONF)}`
 
@@ -382,6 +382,9 @@ export async function ensureConfig(): Promise<SettingsSchema> {
 	
 	// Point a stored version this image does not ship (Knots 29.x builds, "BIP110") at the one it does
 	await migrateBip110()
+
+	// 32.x: a datacarriercost of 1 stored by a 31.x image becomes the new default 2, once
+	await migrateDatacarriercost32()
 
 	// Write out settings.json
 	const settings = applyDerivedSettings(await loadAndValidateSettings())

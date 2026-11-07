@@ -19,7 +19,11 @@ Kept deliberately small so upstream's fixes keep applying:
    (`migrateBip110`), because the bitcoind manager refuses to start a version that is not installed.
 3. **Settings follow Bitcoin Knots SHA256 31.2.** Every setting is written into `bitcoin.conf`, so the UI defaults
    override the node's: `blockmaxsize`/`blockmaxweight` default to the node's 300000 / 1200000 (upstream 3985000);
-   `datacarriersize` stays 42 (no per-version override). `maxorphantx` is gone (removed by Bitcoin Core 31). The
+   `datacarriersize` stays 42 (no per-version override). From 32.x, `datacarriercost` defaults to the node's 2 and
+   takes steps of 0.25 (0 to 1000; before, the UI allowed whole numbers only). A 1 stored by a 31.x image is raised to 2
+   once, at the first start of a 32.x image (`migrateDatacarriercost32`, marker `.migrated-datacarriercost-32` in the
+   app state dir); a 1 set afterwards stays. `maxconnections` stays 125 and `dbcache` 450 on Umbrel (device settings;
+   the node's are 200 and 1024). `maxorphantx` is gone (removed by Bitcoin Core 31). The
    BLAKE2b blocknotify toggle is gone; the `datum` toggle stays (this is the chain the official Datum app mines).
    Other UI defaults that differ from bitcoind's (block filter index, txindex, buffers, dbcache, rpcworkqueue) are
    upstream's Umbrel choices and unchanged.
