@@ -17,7 +17,7 @@ Kept deliberately small so upstream's fixes keep applying:
    `AVAILABLE_BITCOIN_KNOTS_VERSIONS` must equal the directory under `/opt/bitcoind`.
 2. **Stored versions from upstream** (Knots 29.x choices, "BIP110") are moved to "latest" at startup
    (`migrateBip110`), because the bitcoind manager refuses to start a version that is not installed.
-3. **Settings follow Bitcoin Knots SHA256 31.2.** Every setting is written into `bitcoin.conf`, so the UI defaults
+3. **Settings follow Bitcoin Knots SHA256 32.1.** Every setting is written into `bitcoin.conf`, so the UI defaults
    override the node's: `blockmaxsize`/`blockmaxweight` default to the node's 300000 / 1200000 (upstream 3985000);
    `datacarriersize` stays 42 (no per-version override). From 32.x, `datacarriercost` defaults to the node's 2 and
    takes steps of 0.25 (0 to 1000; before, the UI allowed whole numbers only). A 1 stored by a 31.x image is raised to 2
