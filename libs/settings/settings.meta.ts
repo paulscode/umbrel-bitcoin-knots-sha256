@@ -440,6 +440,9 @@ export const settingsMetadata = {
 		label: 'Max script size',
 		bitcoinLabel: 'maxscriptsize',
 		description: 'Maximum size of scripts (including the entire witness stack) we relay and mine in bytes',
+		// bitcoind holds it in an unsigned 32-bit variable and, from knots#298, refuses to start outside it.
+		min: 0,
+		max: 4294967295,
 		default: 1650,
 	},
 

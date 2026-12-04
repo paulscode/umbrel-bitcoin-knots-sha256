@@ -207,6 +207,35 @@ export async function migrateDatacarriercost32() {
 	await fse.writeFile(marker, new Date().toISOString() + '\n')
 }
 
+// bitcoind reads -maxscriptsize into an unsigned 32-bit variable. Up to 32.1.knots-sha256.20261113
+// a value outside it was converted silently (mod 2^32, so -1 meant no limit); from knots#298 on, the
+// node refuses to start with one, and the settings form now stops at the range. A stored value
+// outside it is replaced by the one the old node had in effect, so the update keeps behaviour and
+// the node starts. No marker: a value in range is never touched.
+const UINT32_OPTIONS = ['maxscriptsize'] as const
+export const wrapUint32 = (v: number) => ((Math.trunc(v) % 2 ** 32) + 2 ** 32) % 2 ** 32
+export async function migrateUint32Options() {
+	if (!(await fse.pathExists(SETTINGS_JSON))) return
+	const config = await fse.readJson(SETTINGS_JSON).catch((err) => {
+		const msg =
+			err instanceof SyntaxError ? '[migration] Invalid JSON in settings.json' : '[migration] Unable to read settings.json'
+		throw new Error(`${msg}: ${err.message}`)
+	})
+	let changed = false
+	for (const key of UINT32_OPTIONS) {
+		const v = config[key]
+		if (v === undefined || v === null || v === '') continue
+		const n = Number(v)
+		if (!Number.isFinite(n)) continue
+		const w = wrapUint32(n)
+		if (w !== n) {
+			config[key] = w
+			changed = true
+		}
+	}
+	if (changed) await writeWithBackup(SETTINGS_JSON, JSON.stringify(config, null, 2) + '\n')
+}
+
 // Previous app's bitcoin-config.json for reference:
 
 // const DEFAULT_ADVANCED_SETTINGS = {
