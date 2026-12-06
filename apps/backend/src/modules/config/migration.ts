@@ -5,7 +5,7 @@ import fse from 'fs-extra'
 import {ZodError} from 'zod'
 
 import {writeWithBackup} from './fs-helpers.js'
-import {APP_STATE_DIR, SETTINGS_JSON} from '../../lib/paths.js'
+import {APP_STATE_DIR, BITCOIN_CONF, SETTINGS_JSON} from '../../lib/paths.js'
 import {
 	schemaForVersion,
 	settingsMetadata,
@@ -207,13 +207,22 @@ export async function migrateDatacarriercost32() {
 	await fse.writeFile(marker, new Date().toISOString() + '\n')
 }
 
-// bitcoind reads -maxscriptsize into an unsigned 32-bit variable. Up to 32.1.knots-sha256.20261113
-// a value outside it was converted silently (mod 2^32, so -1 meant no limit); from knots#298 on, the
-// node refuses to start with one, and the settings form now stops at the range. A stored value
-// outside it is replaced by the one the old node had in effect, so the update keeps behaviour and
-// the node starts. No marker: a value in range is never touched.
-const UINT32_OPTIONS = ['maxscriptsize'] as const
-export const wrapUint32 = (v: number) => ((Math.trunc(v) % 2 ** 32) + 2 ** 32) % 2 ** 32
+// bitcoind reads -bytespersigop, -bytespersigopstrict and -maxscriptsize into an unsigned 32-bit
+// variable. Up to 32.1.knots-sha256.20261113 it parsed the decimal text as a saturating signed 64-bit
+// integer (leading digits only, an optional sign) and kept the low 32 bits, so -1 meant no limit;
+// from knots#298 on, the node refuses to start with a value outside 0..4294967295. A stored value is
+// replaced by the one the old node had in effect, so the update keeps behaviour and the node starts.
+// No marker: a value in range is never touched.
+const UINT32_OPTIONS = new Set(['bytespersigop', 'bytespersigopstrict', 'maxscriptsize'])
+const INT64_MIN = -(1n << 63n)
+const INT64_MAX = -INT64_MIN - 1n
+export function legacyUint32(value: string): string {
+	const n = BigInt(/^[+-]?[0-9]+/.exec(value.trim())?.[0] ?? '0')
+	const int64 = n < INT64_MIN ? INT64_MIN : n > INT64_MAX ? INT64_MAX : n
+	return BigInt.asUintN(32, int64).toString()
+}
+
+// The settings form: only maxscriptsize is a setting here.
 export async function migrateUint32Options() {
 	if (!(await fse.pathExists(SETTINGS_JSON))) return
 	const config = await fse.readJson(SETTINGS_JSON).catch((err) => {
@@ -221,19 +230,48 @@ export async function migrateUint32Options() {
 			err instanceof SyntaxError ? '[migration] Invalid JSON in settings.json' : '[migration] Unable to read settings.json'
 		throw new Error(`${msg}: ${err.message}`)
 	})
-	let changed = false
-	for (const key of UINT32_OPTIONS) {
-		const v = config[key]
-		if (v === undefined || v === null || v === '') continue
-		const n = Number(v)
-		if (!Number.isFinite(n)) continue
-		const w = wrapUint32(n)
-		if (w !== n) {
-			config[key] = w
-			changed = true
-		}
+	const v = config['maxscriptsize']
+	if (v === undefined || v === null || v === '') return
+	const w = Number(legacyUint32(String(v)))
+	if (w !== Number(v)) {
+		config['maxscriptsize'] = w
+		await writeWithBackup(SETTINGS_JSON, JSON.stringify(config, null, 2) + '\n')
 	}
-	if (changed) await writeWithBackup(SETTINGS_JSON, JSON.stringify(config, null, 2) + '\n')
+}
+
+// The custom options (the user's own lines in bitcoin.conf): the three options at the top level,
+// with a network prefix (main.maxscriptsize) or inside a [section]. Only the value is rewritten;
+// the rest of each line, comments included, is kept.
+export function rewriteUint32Lines(text: string): string {
+	let inSection = false
+	return text
+		.split('\n')
+		.map((line) => {
+			const hash = line.indexOf('#')
+			const entry = (hash === -1 ? line : line.slice(0, hash)).trim()
+			if (entry.startsWith('[') && entry.endsWith(']')) {
+				inSection = true
+				return line
+			}
+			const eq = entry.indexOf('=')
+			if (eq === -1) return line
+			const key = entry.slice(0, eq).trim()
+			const option = inSection ? key : key.slice(key.indexOf('.') + 1)
+			if (!UINT32_OPTIONS.has(option)) return line
+			const value = entry.slice(eq + 1).trim()
+			const wrapped = legacyUint32(value)
+			if (wrapped === value) return line
+			const comment = hash === -1 ? '' : ' ' + line.slice(hash)
+			return `${key}=${wrapped}${comment}`
+		})
+		.join('\n')
+}
+
+export async function migrateCustomUint32Options() {
+	if (!(await fse.pathExists(BITCOIN_CONF))) return
+	const text = await fse.readFile(BITCOIN_CONF, 'utf8')
+	const rewritten = rewriteUint32Lines(text)
+	if (rewritten !== text) await writeWithBackup(BITCOIN_CONF, rewritten)
 }
 
 // Previous app's bitcoin-config.json for reference:

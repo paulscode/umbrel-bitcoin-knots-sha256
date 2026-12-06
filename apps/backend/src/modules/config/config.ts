@@ -16,7 +16,13 @@ import {
 	type SettingsSchema,
 	type SelectedVersion,
 } from '#settings'
-import {migrateBip110, migrateDatacarriercost32, migrateLegacyConfig, migrateUint32Options} from './migration.js'
+import {
+	migrateBip110,
+	migrateCustomUint32Options,
+	migrateDatacarriercost32,
+	migrateLegacyConfig,
+	migrateUint32Options,
+} from './migration.js'
 
 const BITCOIN_CONF_INCLUDE_LINE = `includeconf=${path.basename(UMBREL_BITCOIN_CONF)}`
 
@@ -386,8 +392,10 @@ export async function ensureConfig(): Promise<SettingsSchema> {
 	// 32.x: a datacarriercost of 1 stored by a 31.x image becomes the new default 2, once
 	await migrateDatacarriercost32()
 
-	// From knots#298 an out-of-range -maxscriptsize stops bitcoind: keep the value the old node had in effect
+	// From knots#298 an out-of-range -maxscriptsize, -bytespersigop or -bytespersigopstrict stops bitcoind:
+	// keep the value the old node had in effect, in the settings and in the custom options
 	await migrateUint32Options()
+	await migrateCustomUint32Options()
 
 	// Write out settings.json
 	const settings = applyDerivedSettings(await loadAndValidateSettings())
