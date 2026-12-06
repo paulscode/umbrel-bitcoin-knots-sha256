@@ -216,10 +216,26 @@ export async function migrateDatacarriercost32() {
 const UINT32_OPTIONS = new Set(['bytespersigop', 'bytespersigopstrict', 'maxscriptsize'])
 const INT64_MIN = -(1n << 63n)
 const INT64_MAX = -INT64_MIN - 1n
-export function legacyUint32(value: string): string {
+function legacyInt64(value: string): bigint {
 	const n = BigInt(/^[+-]?[0-9]+/.exec(value.trim())?.[0] ?? '0')
-	const int64 = n < INT64_MIN ? INT64_MIN : n > INT64_MAX ? INT64_MAX : n
-	return BigInt.asUintN(32, int64).toString()
+	return n < INT64_MIN ? INT64_MIN : n > INT64_MAX ? INT64_MAX : n
+}
+export function legacyUint32(value: string): string {
+	return BigInt.asUintN(32, legacyInt64(value)).toString()
+}
+
+// -limitclustersize is in kvB and bitcoind multiplies it by 1000. The old node did so unchecked and the
+// cluster code reads the limit as unsigned, so a negative value meant no cluster size limit. The node
+// now refuses one below 0 or one whose product overflows. The closest it accepts to "no limit" is the
+// largest limit -maxmempool allows, which must hold 40 clusters: maxmempool MB * 25 kvB. The smallest
+// maxmempool in effect anywhere (the settings and every custom line) decides, so it suits each network.
+const CLUSTER_SIZE_KVB_MAX = INT64_MAX / 1000n
+const CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL = INT64_MAX / 40_000n
+export function largestClusterSizeKvb(maxmempoolValues: string[]): string {
+	const positive = maxmempoolValues.map(legacyInt64).filter((mb) => mb > 0n)
+	const mb = positive.length ? positive.reduce((a, b) => (a < b ? a : b)) : 300n
+	const kvb = mb * 25n
+	return (kvb < CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL ? kvb : CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL).toString()
 }
 
 // The settings form: only maxscriptsize is a setting here.
@@ -239,27 +255,39 @@ export async function migrateUint32Options() {
 	}
 }
 
-// The custom options (the user's own lines in bitcoin.conf): the three options at the top level,
-// with a network prefix (main.maxscriptsize) or inside a [section]. Only the value is rewritten;
-// the rest of each line, comments included, is kept.
-export function rewriteUint32Lines(text: string): string {
+// The custom options (the user's own lines in bitcoin.conf): bytespersigop, bytespersigopstrict, maxscriptsize and limitclustersize at the top level, with a
+// network prefix (main.maxscriptsize) or inside a [section]. Only the value is rewritten; the rest of
+// each line, comments included, is kept. settingsMaxmempool is the maxmempool the settings write.
+type ConfLine = {line: string; key?: string; value?: string; option?: string; hash: number}
+function parseLines(text: string): ConfLine[] {
 	let inSection = false
-	return text
-		.split('\n')
-		.map((line) => {
-			const hash = line.indexOf('#')
-			const entry = (hash === -1 ? line : line.slice(0, hash)).trim()
-			if (entry.startsWith('[') && entry.endsWith(']')) {
-				inSection = true
-				return line
+	return text.split('\n').map((line) => {
+		const hash = line.indexOf('#')
+		const entry = (hash === -1 ? line : line.slice(0, hash)).trim()
+		if (entry.startsWith('[') && entry.endsWith(']')) {
+			inSection = true
+			return {line, hash}
+		}
+		const eq = entry.indexOf('=')
+		if (eq === -1) return {line, hash}
+		const key = entry.slice(0, eq).trim()
+		const option = inSection ? key : key.slice(key.indexOf('.') + 1)
+		return {line, hash, key, option, value: entry.slice(eq + 1).trim()}
+	})
+}
+export function rewriteRangeLines(text: string, settingsMaxmempool?: string): string {
+	const lines = parseLines(text)
+	const maxmempool = lines.filter((l) => l.option === 'maxmempool').map((l) => l.value as string)
+	if (settingsMaxmempool !== undefined) maxmempool.push(settingsMaxmempool)
+	return lines
+		.map(({line, hash, key, value, option}) => {
+			if (key === undefined || value === undefined || option === undefined) return line
+			let wrapped = value
+			if (UINT32_OPTIONS.has(option)) wrapped = legacyUint32(value)
+			else if (option === 'limitclustersize') {
+				const kvb = legacyInt64(value)
+				if (kvb < 0n || kvb > CLUSTER_SIZE_KVB_MAX) wrapped = largestClusterSizeKvb(maxmempool)
 			}
-			const eq = entry.indexOf('=')
-			if (eq === -1) return line
-			const key = entry.slice(0, eq).trim()
-			const option = inSection ? key : key.slice(key.indexOf('.') + 1)
-			if (!UINT32_OPTIONS.has(option)) return line
-			const value = entry.slice(eq + 1).trim()
-			const wrapped = legacyUint32(value)
 			if (wrapped === value) return line
 			const comment = hash === -1 ? '' : ' ' + line.slice(hash)
 			return `${key}=${wrapped}${comment}`
@@ -270,7 +298,9 @@ export function rewriteUint32Lines(text: string): string {
 export async function migrateCustomUint32Options() {
 	if (!(await fse.pathExists(BITCOIN_CONF))) return
 	const text = await fse.readFile(BITCOIN_CONF, 'utf8')
-	const rewritten = rewriteUint32Lines(text)
+	const settings = (await fse.pathExists(SETTINGS_JSON)) ? await fse.readJson(SETTINGS_JSON).catch(() => ({})) : {}
+	const m = (settings as Record<string, unknown>)['maxmempool']
+	const rewritten = rewriteRangeLines(text, m === undefined || m === null || m === '' ? undefined : String(m))
 	if (rewritten !== text) await writeWithBackup(BITCOIN_CONF, rewritten)
 }
 

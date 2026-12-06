@@ -392,8 +392,9 @@ export async function ensureConfig(): Promise<SettingsSchema> {
 	// 32.x: a datacarriercost of 1 stored by a 31.x image becomes the new default 2, once
 	await migrateDatacarriercost32()
 
-	// From knots#298 an out-of-range -maxscriptsize, -bytespersigop or -bytespersigopstrict stops bitcoind:
-	// keep the value the old node had in effect, in the settings and in the custom options
+	// From knots#298 an out-of-range -maxscriptsize, -bytespersigop, -bytespersigopstrict or -limitclustersize stops
+	// bitcoind: keep the value the old node had in effect (or, for -limitclustersize, the closest it accepts),
+	// in the settings and in the custom options
 	await migrateUint32Options()
 	await migrateCustomUint32Options()
 
