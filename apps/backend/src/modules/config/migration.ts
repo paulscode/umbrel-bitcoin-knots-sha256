@@ -5,7 +5,7 @@ import fse from 'fs-extra'
 import {ZodError} from 'zod'
 
 import {writeWithBackup} from './fs-helpers.js'
-import {APP_STATE_DIR, BITCOIN_CONF, SETTINGS_JSON} from '../../lib/paths.js'
+import {APP_STATE_DIR, BITCOIN_CONF, SETTINGS_JSON, UMBREL_BITCOIN_CONF} from '../../lib/paths.js'
 import {
 	schemaForVersion,
 	settingsMetadata,
@@ -225,17 +225,61 @@ export function legacyUint32(value: string): string {
 }
 
 // -limitclustersize is in kvB and bitcoind multiplies it by 1000. The old node did so unchecked and the
-// cluster code reads the limit as unsigned, so a negative value meant no cluster size limit. The node
-// now refuses one below 0 or one whose product overflows. The closest it accepts to "no limit" is the
-// largest limit -maxmempool allows, which must hold 40 clusters: maxmempool MB * 25 kvB. The smallest
-// maxmempool in effect anywhere (the settings and every custom line) decides, so it suits each network.
+// cluster code reads the limit as unsigned, so a negative (or overflowing) value meant no cluster size
+// limit; the node now refuses one. Such a limit is written as the largest one the mempool budgets allow
+// (maxmempool must hold 40 clusters: maxmempool MB * 25 kvB), followed by AUTO_CLUSTER_SIZE. Reading the
+// note back restores "no limit", so every later save recomputes the limit from the settings in effect:
+// lowering Max mempool size or turning on Blocks only cannot leave a limit the node refuses. A limit
+// without the note is the user's own and is never changed. The budgets are every maxmempool in the
+// custom options and the settings' own file, the default 300 MB for a network without one, and Blocks
+// only's 5 MB default for a network that turns it on without a maxmempool; the smallest decides.
+export const AUTO_CLUSTER_SIZE =
+	'automatic: no cluster size limit before knots#298, now the largest maxmempool allows'
 const CLUSTER_SIZE_KVB_MAX = INT64_MAX / 1000n
 const CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL = INT64_MAX / 40_000n
-export function largestClusterSizeKvb(maxmempoolValues: string[]): string {
-	const positive = maxmempoolValues.map(legacyInt64).filter((mb) => mb > 0n)
-	const mb = positive.length ? positive.reduce((a, b) => (a < b ? a : b)) : 300n
-	const kvb = mb * 25n
-	return (kvb < CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL ? kvb : CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL).toString()
+const DEFAULT_MAXMEMPOOL_MB = 300n
+const BLOCKS_ONLY_MAXMEMPOOL_MB = 5n
+const min = (a: bigint, b: bigint) => (a < b ? a : b)
+const configFlag = (value: string) => value === '' || legacyInt64(value) !== 0n
+
+type ConfEntry = {scope: string | null; option: string; key: string; value: string; comment: string}
+type ConfLine = {line: string; entry?: ConfEntry}
+function parseConf(text: string): ConfLine[] {
+	let section: string | null = null
+	return text.split('\n').map((line) => {
+		const [entry, ...comment] = line.split('#').map((part) => part.trim())
+		if (entry.startsWith('[') && entry.endsWith(']')) {
+			section = entry.slice(1, -1)
+			return {line}
+		}
+		const eq = entry.indexOf('=')
+		if (eq === -1) return {line}
+		const key = entry.slice(0, eq).trim()
+		const dot = section === null ? key.indexOf('.') : -1
+		const scope = dot < 0 ? section : key.slice(0, dot)
+		return {line, entry: {scope, option: key.slice(dot + 1), key, value: entry.slice(eq + 1).trim(), comment: comment.join('#')}}
+	})
+}
+
+export function largestClusterSizeKvb(entries: ConfEntry[]): string {
+	const budgetScopes = new Set<string | null>()
+	const blocksOnlyScopes = new Set<string | null>()
+	let smallest: bigint | undefined
+	for (const {scope, option, value} of entries) {
+		if (option === 'maxmempool' || option === 'nomaxmempool') {
+			budgetScopes.add(scope)
+			const mb = option === 'maxmempool' ? legacyInt64(value) : BigInt(!configFlag(value))
+			if (mb > 0n) smallest = min(smallest ?? mb, mb)
+		} else if ((option === 'blocksonly' || option === 'noblocksonly') && configFlag(value) === (option === 'blocksonly')) {
+			blocksOnlyScopes.add(scope)
+		}
+	}
+	if (!budgetScopes.has(null)) {
+		const blocksOnlyDefault = [...blocksOnlyScopes].some((scope) => !budgetScopes.has(scope))
+		const mb = blocksOnlyDefault ? BLOCKS_ONLY_MAXMEMPOOL_MB : DEFAULT_MAXMEMPOOL_MB
+		smallest = min(smallest ?? mb, mb)
+	}
+	return min(((smallest ?? DEFAULT_MAXMEMPOOL_MB) * 1_000_000n) / 40_000n, CLUSTER_SIZE_KVB_MAX_FOR_MEMPOOL).toString()
 }
 
 // The settings form: only maxscriptsize is a setting here.
@@ -255,52 +299,39 @@ export async function migrateUint32Options() {
 	}
 }
 
-// The custom options (the user's own lines in bitcoin.conf): bytespersigop, bytespersigopstrict, maxscriptsize and limitclustersize at the top level, with a
-// network prefix (main.maxscriptsize) or inside a [section]. Only the value is rewritten; the rest of
-// each line, comments included, is kept. settingsMaxmempool is the maxmempool the settings write.
-type ConfLine = {line: string; key?: string; value?: string; option?: string; hash: number}
-function parseLines(text: string): ConfLine[] {
-	let inSection = false
-	return text.split('\n').map((line) => {
-		const hash = line.indexOf('#')
-		const entry = (hash === -1 ? line : line.slice(0, hash)).trim()
-		if (entry.startsWith('[') && entry.endsWith(']')) {
-			inSection = true
-			return {line, hash}
-		}
-		const eq = entry.indexOf('=')
-		if (eq === -1) return {line, hash}
-		const key = entry.slice(0, eq).trim()
-		const option = inSection ? key : key.slice(key.indexOf('.') + 1)
-		return {line, hash, key, option, value: entry.slice(eq + 1).trim()}
-	})
-}
-export function rewriteRangeLines(text: string, settingsMaxmempool?: string): string {
-	const lines = parseLines(text)
-	const maxmempool = lines.filter((l) => l.option === 'maxmempool').map((l) => l.value as string)
-	if (settingsMaxmempool !== undefined) maxmempool.push(settingsMaxmempool)
+// The custom options (the user's own lines in bitcoin.conf): bytespersigop, bytespersigopstrict,
+// maxscriptsize and limitclustersize at the top level, with a network prefix (main.maxscriptsize) or
+// inside a [section]. Only those values are rewritten; every other line, and the rest of each rewritten
+// line's text before its comment, is kept. settingsConf is umbrel-bitcoin.conf, which the custom
+// options include, so its maxmempool and blocksonly count towards the budgets.
+export function rewriteRangeLines(text: string, settingsConf = ''): string {
+	const lines = parseConf(text)
+	const budgetEntries = [...lines, ...parseConf(settingsConf)].flatMap(({entry}) => (entry ? [entry] : []))
+	let largest: string | undefined
 	return lines
-		.map(({line, hash, key, value, option}) => {
-			if (key === undefined || value === undefined || option === undefined) return line
-			let wrapped = value
-			if (UINT32_OPTIONS.has(option)) wrapped = legacyUint32(value)
-			else if (option === 'limitclustersize') {
-				const kvb = legacyInt64(value)
-				if (kvb < 0n || kvb > CLUSTER_SIZE_KVB_MAX) wrapped = largestClusterSizeKvb(maxmempool)
+		.map(({line, entry}) => {
+			if (!entry) return line
+			const {key, value, option, comment} = entry
+			if (UINT32_OPTIONS.has(option)) {
+				const wrapped = legacyUint32(value)
+				return wrapped === value ? line : `${key}=${wrapped}${comment ? ` # ${comment}` : ''}`
 			}
-			if (wrapped === value) return line
-			const comment = hash === -1 ? '' : ' ' + line.slice(hash)
-			return `${key}=${wrapped}${comment}`
+			if (option !== 'limitclustersize') return line
+			const kvb = legacyInt64(value)
+			if (comment !== AUTO_CLUSTER_SIZE && kvb >= 0n && kvb <= CLUSTER_SIZE_KVB_MAX) return line
+			largest ??= largestClusterSizeKvb(budgetEntries)
+			return `${key}=${largest} # ${AUTO_CLUSTER_SIZE}`
 		})
 		.join('\n')
 }
 
-export async function migrateCustomUint32Options() {
+// Run whenever the settings' own file is written (start, settings save, restore defaults) and after the
+// custom options are edited, so an automatic cluster size limit always follows the settings in effect.
+export async function repairCustomOptions() {
 	if (!(await fse.pathExists(BITCOIN_CONF))) return
 	const text = await fse.readFile(BITCOIN_CONF, 'utf8')
-	const settings = (await fse.pathExists(SETTINGS_JSON)) ? await fse.readJson(SETTINGS_JSON).catch(() => ({})) : {}
-	const m = (settings as Record<string, unknown>)['maxmempool']
-	const rewritten = rewriteRangeLines(text, m === undefined || m === null || m === '' ? undefined : String(m))
+	const settingsConf = await fse.readFile(UMBREL_BITCOIN_CONF, 'utf8').catch(() => '')
+	const rewritten = rewriteRangeLines(text, settingsConf)
 	if (rewritten !== text) await writeWithBackup(BITCOIN_CONF, rewritten)
 }
 

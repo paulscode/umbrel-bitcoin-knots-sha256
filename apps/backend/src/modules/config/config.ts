@@ -18,10 +18,10 @@ import {
 } from '#settings'
 import {
 	migrateBip110,
-	migrateCustomUint32Options,
 	migrateDatacarriercost32,
 	migrateLegacyConfig,
 	migrateUint32Options,
+	repairCustomOptions,
 } from './migration.js'
 
 const BITCOIN_CONF_INCLUDE_LINE = `includeconf=${path.basename(UMBREL_BITCOIN_CONF)}`
@@ -392,11 +392,8 @@ export async function ensureConfig(): Promise<SettingsSchema> {
 	// 32.x: a datacarriercost of 1 stored by a 31.x image becomes the new default 2, once
 	await migrateDatacarriercost32()
 
-	// From knots#298 an out-of-range -maxscriptsize, -bytespersigop, -bytespersigopstrict or -limitclustersize stops
-	// bitcoind: keep the value the old node had in effect (or, for -limitclustersize, the closest it accepts),
-	// in the settings and in the custom options
+	// From knots#298 an out-of-range -maxscriptsize stops bitcoind: keep the value the old node had in effect
 	await migrateUint32Options()
-	await migrateCustomUint32Options()
 
 	// Write out settings.json
 	const settings = applyDerivedSettings(await loadAndValidateSettings())
@@ -406,6 +403,9 @@ export async function ensureConfig(): Promise<SettingsSchema> {
 	// Write umbrel-bitcoin.conf + ensure include line in bitcoin.conf
 	await writeUmbrelConf(settings)
 	await ensureIncludeLine()
+
+	// Custom options: knots#298 ranges, and an automatic cluster size limit recomputed from these settings
+	await repairCustomOptions()
 
 	return settings
 }
@@ -448,6 +448,9 @@ export async function updateSettings(patch: Partial<SettingsSchema>): Promise<Se
 	// Ensure bitcoin.conf has "includeconf=umbrel-bitcoin.conf"
 	await ensureIncludeLine()
 
+	// Custom options: knots#298 ranges, and an automatic cluster size limit recomputed from these settings
+	await repairCustomOptions()
+
 	// Restart bitcoind so changes take effect
 	await restart()
 
@@ -482,6 +485,9 @@ export async function restoreDefaults(): Promise<SettingsSchema> {
 	// Ensure bitcoin.conf has "includeconf=umbrel-bitcoin.conf"
 	await ensureIncludeLine()
 
+	// Custom options: knots#298 ranges, and an automatic cluster size limit recomputed from these settings
+	await repairCustomOptions()
+
 	// Restart bitcoind so changes take effect
 	await restart()
 
@@ -513,8 +519,12 @@ export async function updateCustomOptions(rawText: string): Promise<string> {
 
 	await writeWithBackup(BITCOIN_CONF, newContents)
 
+	// Keep the new lines within what knots#298 accepts, as on every start
+	await repairCustomOptions()
+
 	// Restart bitcoind so the new config is applied
 	await restart()
 
-	return userLines
+	// What is now on disk, so the editor shows any value the repair changed
+	return getCustomOptions()
 }
